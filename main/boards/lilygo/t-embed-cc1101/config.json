@@ -5,7 +5,9 @@
     "builds": [
         {
             "name": "lilygo-t-embed-cc1101",
-            "sdkconfig_append": []
+            "sdkconfig_append": [
+                "CONFIG_LV_FONT_UNSCII_16=y"
+            ]
         }
     ]
 }

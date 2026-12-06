@@ -13,6 +13,7 @@
 #include <esp_sleep.h>
 #include <esp_system.h>
 #include <atomic>
+#include <cmath>
 #include <functional>
 #include <string>
 #include <driver/gpio.h>
@@ -25,6 +26,15 @@
 #include <lvgl.h>
 
 #define TAG "LilygoTEmbedCc1101Board"
+
+extern "C" const lv_image_dsc_t boot32;  // 32Boot background (boot32.c, 320x170 RGB565)
+
+// Ventoy-like pixel font (unscii-16). Needs CONFIG_LV_FONT_UNSCII_16=y (set in config.json).
+#if LV_FONT_UNSCII_16
+#define BOOT_FONT (&lv_font_unscii_16)
+#else
+#define BOOT_FONT LV_FONT_DEFAULT
+#endif
 
 #define ARRAY_LEN(a) (static_cast<int>(sizeof(a) / sizeof((a)[0])))
 
@@ -52,20 +62,23 @@ struct EyeStyleDef {
     const char* name;
     int w;
     int h;
-    int radius;
+    int radius;   // percent of half the shorter side (100 = full circle)
     int spacing;  // distance from the screen centre to the centre of each eye
 };
 
 static const EyeStyleDef kEyeStyles[] = {
-    {"Round",       62, 62, LV_RADIUS_CIRCLE, 52},
-    {"Soft square", 60, 60, 16,               52},
-    {"Tall oval",   46, 78, LV_RADIUS_CIRCLE, 56},
-    {"Wide oval",   80, 52, LV_RADIUS_CIRCLE, 62},
-    {"Small dots",  36, 36, LV_RADIUS_CIRCLE, 46},
+    {"Round",       62, 62, 100, 52},
+    {"Soft square", 60, 60, 53,  52},
+    {"Tall oval",   46, 78, 100, 56},
+    {"Wide oval",   80, 52, 100, 62},
+    {"Small dots",  36, 36, 100, 46},
 };
 
-enum EyeAnim { kAnimOff = 0, kAnimBlink, kAnimLook, kAnimBreathe };
-static const char* const kAnimNames[] = {"Off", "Blink", "Look around", "Breathe"};
+enum EyeAnim { kAnimOff = 0, kAnimBreathe, kAnimLook, kAnimAlive };
+static const char* const kAnimNames[] = {"Off", "Breathe", "Look around", "Alive"};
+
+enum BootItem { kBootStart = 0, kBootWifi, kBootSettings, kBootReboot, kBootSleep, kBootCount };
+static const char* const kBootNames[kBootCount] = {"Start Xiaozhi AI", "Wi-Fi setup", "Settings", "Reboot", "Deep sleep"};
 
 static const char* const kPosNames[] = {"Up", "Center", "Down"};
 static const int kPosOffsets[] = {-18, 0, 16};
@@ -80,7 +93,7 @@ struct EmoMod {
     int w_pct;
     int h_pct;
     int dy;
-    int radius;  // -1 = keep the radius of the selected eye style
+    int radius;  // percent (see above), -1 = keep the radius of the selected eye style
 };
 
 static EmoMod EmotionToMod(const std::string& e) {
@@ -90,7 +103,7 @@ static EmoMod EmotionToMod(const std::string& e) {
     } else if (e == "sad" || e == "crying") {
         return {90, 71, 12, -1};   // lower, droopy
     } else if (e == "angry") {
-        return {100, 61, 0, 10};   // flat, hard-edged
+        return {100, 61, 0, 35};   // flat, hard-edged
     } else if (e == "surprised" || e == "shocked") {
         return {123, 123, 0, -1};  // big
     } else if (e == "thinking" || e == "confused" || e == "embarrassed") {
@@ -105,14 +118,6 @@ static bool TimeReached(uint32_t now, uint32_t deadline) {
     return static_cast<int32_t>(now - deadline) >= 0;
 }
 
-static int Approach(int cur, int target) {
-    int d = target - cur;
-    if (d == 0) return cur;
-    int step = d / 3;
-    if (step == 0) step = d > 0 ? 1 : -1;
-    return cur + step;
-}
-
 // ---------------------------------------------------------------------------------------------
 // Display: two eyes (black on light theme, white on dark theme) + settings menu
 // ---------------------------------------------------------------------------------------------
@@ -125,32 +130,51 @@ private:
     static constexpr uint32_t kMenuIdleMs = 30000;
     static constexpr uint32_t kArmMs = 3000;
 
+    static constexpr uint32_t kBootMs = 6000;
+
     // --- eyes ---
     lv_obj_t* eyes_layer_ = nullptr;
     lv_obj_t* left_eye_ = nullptr;
     lv_obj_t* right_eye_ = nullptr;
+    lv_obj_t* left_glint_ = nullptr;
+    lv_obj_t* right_glint_ = nullptr;
     lv_timer_t* tick_timer_ = nullptr;
 
     EmoMod emo_ = {100, 100, 0, -1};
+    float cur_w_ = 100, cur_h_ = 100, cur_dy_ = 0, cur_r_ = 100;  // smoothed emotion shape
     bool eyes_black_ = false;       // true on a light theme
     uint32_t next_theme_check_ = 0;
 
-    bool blinking_ = false;
-    uint32_t next_blink_ = 0;
-    uint32_t blink_end_ = 0;
+    // Motion is time based (dt in seconds), so uneven frame pacing does not cause judder.
+    uint32_t last_tick_ = 0;
+    float gx_ = 0, gy_ = 0, gvx_ = 0, gvy_ = 0;   // gaze spring (px)
+    float gtx_ = 0, gty_ = 0;                       // gaze target
+    float micro_x_ = 0, micro_y_ = 0;               // tiny eye jitter
+    float pop_ = 0.04f, pop_v_ = 0;                 // scale spring: "wake up" and emotion pop
+    float phase_ = 0;                               // seconds, wraps at 120
     uint32_t next_look_ = 0;
-    int look_x_ = 0, look_y_ = 0, look_tx_ = 0, look_ty_ = 0;
-    int breathe_pct_ = 100;
-    uint32_t breathe_phase_ms_ = 0;
+    uint32_t next_micro_ = 0;
 
-    struct Applied {
-        int w = -1, h = -1, radius = -1, lx = -9999, rx = -9999, dy = -9999;
-        int black = -1;
-    } applied_;
+    struct EyeGeom {
+        int x = -9999, y = -9999, w = -1, h = -1, r = -1, gx = -9999, gy = -9999, gd = -1, gshow = -1;
+    };
+    EyeGeom applied_[2];
+    int applied_black_ = -1;
+
+    // --- 32Boot screen ---
+    lv_obj_t* boot_root_ = nullptr;
+    lv_obj_t* boot_row_[kBootCount] = {};
+    lv_obj_t* boot_lbl_[kBootCount] = {};
+    lv_obj_t* boot_count_ = nullptr;
+    std::atomic<bool> boot_open_{false};
+    int boot_sel_ = 0;
+    bool boot_auto_ = true;
+    uint32_t boot_deadline_ = 0;
+    int boot_secs_ = -1;
 
     // --- settings (saved in NVS namespace "eyes") ---
     int style_ = 0;
-    int anim_ = kAnimBlink;
+    int anim_ = kAnimAlive;
     int pos_ = 1;
     int bright_idx_ = 3;
     int flip_ = 0;
@@ -175,12 +199,12 @@ private:
     void LoadSettings() {
         Settings s("eyes", false);
         style_ = s.GetInt("style", 0);
-        anim_ = s.GetInt("anim", kAnimBlink);
+        anim_ = s.GetInt("anim", kAnimAlive);
         pos_ = s.GetInt("pos", 1);
         bright_idx_ = s.GetInt("bright", 3);
         flip_ = s.GetInt("flip", 0);
         if (style_ < 0 || style_ >= ARRAY_LEN(kEyeStyles)) style_ = 0;
-        if (anim_ < 0 || anim_ >= ARRAY_LEN(kAnimNames)) anim_ = kAnimBlink;
+        if (anim_ < 0 || anim_ >= ARRAY_LEN(kAnimNames)) anim_ = kAnimAlive;
         if (pos_ < 0 || pos_ >= ARRAY_LEN(kPosNames)) pos_ = 1;
         if (bright_idx_ < 0 || bright_idx_ >= ARRAY_LEN(kBrightNames)) bright_idx_ = 3;
         flip_ = flip_ ? 1 : 0;
@@ -205,51 +229,135 @@ private:
         eyes_black_ = lum >= 128;  // light background -> black eyes, dark background -> white eyes
     }
 
+    static float Clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+    // Exponential smoothing = ease-out, independent of the frame rate.
+    static float Smooth(float cur, float target, float dt, float tau) {
+        return cur + (target - cur) * (1.0f - expf(-dt / tau));
+    }
+
+    // Damped spring (zeta < 1 = a little overshoot), sub-stepped so any dt is stable.
+    static void Spring(float& x, float& v, float target, float k, float zeta, float dt) {
+        const float c = 2.0f * zeta * sqrtf(k);
+        const int n = static_cast<int>(dt / 0.008f) + 1;
+        const float h = dt / n;
+        for (int i = 0; i < n; i++) {
+            v += (k * (target - x) - c * v) * h;
+            x += v * h;
+        }
+    }
+
+    void ApplyEye(int i, lv_obj_t* eye, lv_obj_t* glint, const EyeGeom& g) {
+        EyeGeom& a = applied_[i];
+        if (g.w != a.w || g.h != a.h) lv_obj_set_size(eye, g.w, g.h);
+        if (g.x != a.x || g.y != a.y) lv_obj_set_pos(eye, g.x, g.y);
+        if (g.r != a.r) lv_obj_set_style_radius(eye, g.r, 0);
+        if (g.gshow != a.gshow) {
+            if (g.gshow) lv_obj_remove_flag(glint, LV_OBJ_FLAG_HIDDEN);
+            else lv_obj_add_flag(glint, LV_OBJ_FLAG_HIDDEN);
+        }
+        if (g.gshow) {
+            if (g.gd != a.gd) lv_obj_set_size(glint, g.gd, g.gd);
+            if (g.gx != a.gx || g.gy != a.gy || g.gd != a.gd) lv_obj_set_pos(glint, g.gx, g.gy);
+        }
+        a = g;
+    }
+
+    // Geometry from the current animation state. Only properties that really changed are touched,
+    // so LVGL invalidates (and redraws) as little as possible.
     void Layout() {
         if (left_eye_ == nullptr) return;
         const EyeStyleDef& st = kEyeStyles[style_];
-        int w = st.w * emo_.w_pct * breathe_pct_ / 10000;
-        int h = st.h * emo_.h_pct * breathe_pct_ / 10000;
-        if (blinking_ && h > kBlinkHeight) h = kBlinkHeight;
-        int radius = emo_.radius >= 0 ? emo_.radius : st.radius;
-        int dy = kPosOffsets[pos_] + emo_.dy + look_y_;
-        int lx = -st.spacing + look_x_;
-        int rx = st.spacing + look_x_;
+        const int W = LV_HOR_RES, H = LV_VER_RES;
+        const bool breathe = (anim_ == kAnimBreathe || anim_ == kAnimAlive);
 
-        if (w != applied_.w || h != applied_.h) {
-            lv_obj_set_size(left_eye_, w, h);
-            lv_obj_set_size(right_eye_, w, h);
+        // squash & stretch along the direction of the gaze movement
+        const float vx = fabsf(gvx_), vy = fabsf(gvy_);
+        const float sx = 1.0f + Clampf(vx * 0.0008f, 0, 0.15f) - Clampf(vy * 0.0006f, 0, 0.08f);
+        const float sy = 1.0f + Clampf(vy * 0.0008f, 0, 0.15f) - Clampf(vx * 0.0006f, 0, 0.08f);
+        const float br = breathe ? sinf(phase_ * 1.5708f) : 0.0f;   // 4 s period
+        const float bob = breathe ? sinf(phase_ * 1.0472f) : 0.0f;  // 6 s period
+        const float s = pop_ < 0.04f ? 0.04f : pop_;
+
+        const float bw = st.w * cur_w_ * 0.01f * s * sx * (1.0f - 0.015f * br);
+        const float bh = st.h * cur_h_ * 0.01f * s * sy * (1.0f + 0.035f * br);
+        const float verg = Clampf(gx_ / 30.0f, -1.0f, 1.0f) * 0.06f;  // far eye a bit smaller = depth
+        const float cy = H * 0.5f + kPosOffsets[pos_] + cur_dy_ + gy_ + 2.0f * bob;
+
+        for (int i = 0; i < 2; i++) {
+            const float k = 1.0f + (i == 0 ? verg : -verg);
+            EyeGeom g;
+            g.w = static_cast<int>(lroundf(bw * k));
+            g.h = static_cast<int>(lroundf(bh));
+            if (g.w < 2) g.w = 2;
+            if (g.h < 2) g.h = 2;
+            const int cx = static_cast<int>(lroundf(W * 0.5f + (i == 0 ? -st.spacing : st.spacing) + gx_));
+            g.x = cx - g.w / 2;
+            g.y = static_cast<int>(lroundf(cy)) - g.h / 2;
+            const int mn = g.w < g.h ? g.w : g.h;
+            g.r = static_cast<int>(lroundf(mn * 0.5f * cur_r_ * 0.01f));
+            int gd = static_cast<int>(lroundf(mn * 0.26f));
+            g.gd = gd < 4 ? 4 : (gd > 16 ? 16 : gd);
+            g.gshow = (mn >= 24 && s > 0.6f) ? 1 : 0;
+            // the highlight moves less than the eye, which gives a feeling of depth
+            g.gx = g.w / 2 - g.gd / 2 + static_cast<int>(lroundf(g.w * 0.17f - gx_ * 0.2f));
+            g.gy = g.h / 2 - g.gd / 2 + static_cast<int>(lroundf(-g.h * 0.2f - gy_ * 0.2f));
+            ApplyEye(i, i == 0 ? left_eye_ : right_eye_, i == 0 ? left_glint_ : right_glint_, g);
         }
-        if (radius != applied_.radius) {
-            lv_obj_set_style_radius(left_eye_, radius, 0);
-            lv_obj_set_style_radius(right_eye_, radius, 0);
-        }
-        if (w != applied_.w || h != applied_.h || lx != applied_.lx || rx != applied_.rx || dy != applied_.dy) {
-            lv_obj_align(left_eye_, LV_ALIGN_CENTER, lx, dy);
-            lv_obj_align(right_eye_, LV_ALIGN_CENTER, rx, dy);
-        }
-        if ((eyes_black_ ? 1 : 0) != applied_.black) {
+
+        const int black = eyes_black_ ? 1 : 0;
+        if (black != applied_black_) {
             lv_color_t c = eyes_black_ ? lv_color_black() : lv_color_white();
+            lv_color_t gc = eyes_black_ ? lv_color_white() : lv_color_black();
             lv_obj_set_style_bg_color(left_eye_, c, 0);
             lv_obj_set_style_bg_color(right_eye_, c, 0);
+            lv_obj_set_style_bg_color(left_glint_, gc, 0);
+            lv_obj_set_style_bg_color(right_glint_, gc, 0);
+            applied_black_ = black;
         }
-        applied_.w = w;
-        applied_.h = h;
-        applied_.radius = radius;
-        applied_.lx = lx;
-        applied_.rx = rx;
-        applied_.dy = dy;
-        applied_.black = eyes_black_ ? 1 : 0;
     }
 
     void ResetAnimation() {
         uint32_t now = lv_tick_get();
-        blinking_ = false;
-        look_x_ = look_y_ = look_tx_ = look_ty_ = 0;
-        breathe_pct_ = 100;
-        breathe_phase_ms_ = 0;
-        next_blink_ = now + 1500;
-        next_look_ = now + 1000;
+        gtx_ = gty_ = micro_x_ = micro_y_ = 0;
+        next_look_ = now + 1200;
+        next_micro_ = now + 200;
+    }
+
+    void PickGaze(uint32_t now) {
+        if (esp_random() % 100 < 28) {
+            gtx_ = 0;
+            gty_ = 0;
+        } else {
+            gtx_ = static_cast<float>(static_cast<int>(esp_random() % 61) - 30);
+            gty_ = static_cast<float>(static_cast<int>(esp_random() % 25) - 12);
+        }
+        next_look_ = now + 700 + (esp_random() % 2600);
+    }
+
+    void Animate(uint32_t now, float dt) {
+        // emotion shape glides to its target instead of snapping
+        cur_w_ = Smooth(cur_w_, static_cast<float>(emo_.w_pct), dt, 0.09f);
+        cur_h_ = Smooth(cur_h_, static_cast<float>(emo_.h_pct), dt, 0.09f);
+        cur_dy_ = Smooth(cur_dy_, static_cast<float>(emo_.dy), dt, 0.09f);
+        cur_r_ = Smooth(cur_r_, static_cast<float>(emo_.radius >= 0 ? emo_.radius : kEyeStyles[style_].radius), dt, 0.09f);
+        Spring(pop_, pop_v_, 1.0f, 260.0f, 0.38f, dt);
+
+        phase_ += dt;
+        if (phase_ >= 120.0f) phase_ -= 120.0f;
+
+        if (anim_ == kAnimLook || anim_ == kAnimAlive) {
+            if (TimeReached(now, next_look_)) PickGaze(now);
+            if (anim_ == kAnimAlive && TimeReached(now, next_micro_)) {
+                micro_x_ = (static_cast<int>(esp_random() % 7) - 3) * 0.5f;
+                micro_y_ = (static_cast<int>(esp_random() % 5) - 2) * 0.5f;
+                next_micro_ = now + 150 + (esp_random() % 350);
+            }
+        } else {
+            gtx_ = gty_ = micro_x_ = micro_y_ = 0;
+        }
+        Spring(gx_, gvx_, gtx_ + micro_x_, 420.0f, 0.62f, dt);
+        Spring(gy_, gvy_, gty_ + micro_y_, 420.0f, 0.62f, dt);
     }
 
     static void TickCb(lv_timer_t* t) {
@@ -257,45 +365,26 @@ private:
     }
 
     void Tick() {
-        uint32_t now = lv_tick_get();
+        const uint32_t now = lv_tick_get();
+        float dt = static_cast<float>(now - last_tick_) * 0.001f;
+        last_tick_ = now;
+        if (dt > 0.1f) dt = 0.1f;
 
         if (TimeReached(now, next_theme_check_)) {
             UpdateThemeColor();
             next_theme_check_ = now + 300;
         }
 
-        if (anim_ != kAnimOff) {
-            // blink
-            if (!blinking_ && TimeReached(now, next_blink_)) {
-                blinking_ = true;
-                blink_end_ = now + 130;
-            } else if (blinking_ && TimeReached(now, blink_end_)) {
-                blinking_ = false;
-                next_blink_ = now + 2500 + (esp_random() % 3000);
-            }
-            // look around
-            if (anim_ == kAnimLook) {
-                if (TimeReached(now, next_look_)) {
-                    if (esp_random() % 100 < 30) {
-                        look_tx_ = 0;
-                        look_ty_ = 0;
-                    } else {
-                        look_tx_ = static_cast<int>(esp_random() % 41) - 20;
-                        look_ty_ = static_cast<int>(esp_random() % 17) - 8;
-                    }
-                    next_look_ = now + 1200 + (esp_random() % 2800);
-                }
-                look_x_ = Approach(look_x_, look_tx_);
-                look_y_ = Approach(look_y_, look_ty_);
-            }
-            // breathe
-            if (anim_ == kAnimBreathe) {
-                breathe_phase_ms_ = (breathe_phase_ms_ + kTickMs) % 3200;
-                int s = lv_trigo_sin(static_cast<int16_t>(breathe_phase_ms_ * 360 / 3200));
-                breathe_pct_ = 100 + ((s + 32768) * 9) / 65536;  // 100..109 %
-            }
+        // The boot screen covers everything: the eyes sleep under it (no redraw, no flicker).
+        if (boot_open_) {
+            BootTick(now);
+            return;
         }
-        Layout();
+
+        if (dt > 0.0f) {
+            Animate(now, dt);
+            Layout();
+        }
 
         // menu housekeeping
         if (menu_open_) {
@@ -306,6 +395,105 @@ private:
                 armed_item_ = -1;
                 MenuRefresh();
             }
+        }
+    }
+
+    // ----------------------------------------------------------------------------------------
+    // 32Boot screen (Ventoy-like): 32boot image as a half transparent background + text menu
+    // ----------------------------------------------------------------------------------------
+    void BuildBoot() {
+        boot_root_ = lv_obj_create(lv_layer_top());
+        lv_obj_set_size(boot_root_, LV_HOR_RES, LV_VER_RES);
+        lv_obj_set_pos(boot_root_, 0, 0);
+        lv_obj_set_style_bg_color(boot_root_, lv_color_black(), 0);
+        lv_obj_set_style_bg_opa(boot_root_, LV_OPA_COVER, 0);  // opaque: nothing below is redrawn
+        lv_obj_set_style_border_width(boot_root_, 0, 0);
+        lv_obj_set_style_radius(boot_root_, 0, 0);
+        lv_obj_set_style_pad_all(boot_root_, 0, 0);
+        lv_obj_set_style_shadow_width(boot_root_, 0, 0);
+        lv_obj_remove_flag(boot_root_, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_remove_flag(boot_root_, LV_OBJ_FLAG_CLICKABLE);
+
+        lv_obj_t* img = lv_image_create(boot_root_);
+        lv_image_set_src(img, &boot32);
+        lv_obj_set_pos(img, 0, 0);
+        lv_obj_set_style_image_opa(img, LV_OPA_50, 0);  // transparent, but not fully
+
+        auto make_label = [&](lv_obj_t* parent, const char* text, lv_color_t col) {
+            lv_obj_t* l = lv_label_create(parent);
+            lv_obj_set_style_text_font(l, BOOT_FONT, 0);
+            lv_obj_set_style_text_color(l, col, 0);
+            lv_label_set_text(l, text);
+            return l;
+        };
+        lv_obj_align(make_label(boot_root_, "32Boot 1.0", lv_color_white()), LV_ALIGN_TOP_LEFT, 8, 5);
+        boot_count_ = make_label(boot_root_, "", lv_color_hex(0xDDE6FF));
+        lv_obj_align(boot_count_, LV_ALIGN_TOP_RIGHT, -8, 5);
+        lv_obj_align(make_label(boot_root_, "Enter:Boot  Turn:Move  Side:Skip", lv_color_hex(0xDDE6FF)),
+                     LV_ALIGN_BOTTOM_LEFT, 8, -3);
+
+        for (int y : {25, 147}) {  // thin Ventoy-like separators
+            lv_obj_t* line = lv_obj_create(boot_root_);
+            lv_obj_set_size(line, LV_HOR_RES - 16, 1);
+            lv_obj_set_pos(line, 8, y);
+            lv_obj_set_style_bg_color(line, lv_color_white(), 0);
+            lv_obj_set_style_bg_opa(line, LV_OPA_70, 0);
+            lv_obj_set_style_border_width(line, 0, 0);
+            lv_obj_set_style_radius(line, 0, 0);
+            lv_obj_remove_flag(line, LV_OBJ_FLAG_SCROLLABLE);
+        }
+
+        for (int i = 0; i < kBootCount; i++) {
+            lv_obj_t* row = lv_obj_create(boot_root_);
+            lv_obj_set_size(row, LV_HOR_RES - 16, 20);
+            lv_obj_set_pos(row, 8, 30 + i * 23);
+            lv_obj_set_style_radius(row, 0, 0);
+            lv_obj_set_style_border_width(row, 0, 0);
+            lv_obj_set_style_pad_all(row, 0, 0);
+            lv_obj_set_style_shadow_width(row, 0, 0);
+            lv_obj_set_style_bg_color(row, lv_color_hex(0xF2F2F2), 0);
+            lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+            lv_obj_remove_flag(row, LV_OBJ_FLAG_CLICKABLE);
+            lv_obj_t* l = make_label(row, kBootNames[i], lv_color_white());
+            lv_obj_align(l, LV_ALIGN_LEFT_MID, 8, 0);
+            boot_row_[i] = row;
+            boot_lbl_[i] = l;
+        }
+        boot_sel_ = 0;
+        boot_auto_ = true;
+        boot_deadline_ = lv_tick_get() + kBootMs;
+        boot_secs_ = -1;
+        boot_open_ = true;
+        BootRefresh();
+    }
+
+    void BootRefresh() {
+        for (int i = 0; i < kBootCount; i++) {
+            const bool sel = (i == boot_sel_);
+            lv_obj_set_style_bg_opa(boot_row_[i], sel ? LV_OPA_90 : LV_OPA_TRANSP, 0);
+            lv_obj_set_style_text_color(boot_lbl_[i], sel ? lv_color_black() : lv_color_white(), 0);
+        }
+    }
+
+    void BootCloseLocked() {
+        lv_obj_add_flag(boot_root_, LV_OBJ_FLAG_HIDDEN);
+        boot_open_ = false;
+        pop_ = 0.04f;  // the eyes "wake up": grow from nothing with a small overshoot
+        pop_v_ = 0;
+        last_tick_ = lv_tick_get();
+    }
+
+    void BootTick(uint32_t now) {
+        if (!boot_auto_) return;
+        const int32_t left = static_cast<int32_t>(boot_deadline_ - now);
+        if (left <= 0) {
+            BootCloseLocked();
+            return;
+        }
+        const int secs = (left + 999) / 1000;
+        if (secs != boot_secs_) {
+            boot_secs_ = secs;
+            lv_label_set_text_fmt(boot_count_, "Boot in %ds", secs);
         }
     }
 
@@ -469,6 +657,38 @@ public:
     void OnFlip(std::function<void(bool)> cb) { on_flip_ = cb; }
 
     bool IsMenuOpen() const { return menu_open_; }
+    bool IsBootOpen() const { return boot_open_; }
+
+    // Encoder turned while the 32Boot screen is open
+    void BootRotate(bool up) {
+        DisplayLockGuard lock(this);
+        if (!boot_open_) return;
+        if (boot_auto_) {
+            boot_auto_ = false;
+            lv_label_set_text(boot_count_, "Auto boot off");
+        }
+        boot_sel_ = (boot_sel_ + (up ? 1 : kBootCount - 1)) % kBootCount;
+        BootRefresh();
+    }
+
+    // Encoder pressed: returns the chosen BootItem (the board runs Wi-Fi setup / reboot / sleep), -1 if none
+    int BootClick() {
+        int item;
+        {
+            DisplayLockGuard lock(this);
+            if (!boot_open_) return -1;
+            item = boot_sel_;
+            BootCloseLocked();
+        }
+        if (item == kBootSettings) ToggleMenu();
+        return item;
+    }
+
+    // Side button: skip the boot screen
+    void BootSkip() {
+        DisplayLockGuard lock(this);
+        if (boot_open_) BootCloseLocked();
+    }
 
     int SavedBrightness() {
         Settings s("eyes", false);
@@ -587,9 +807,25 @@ public:
             lv_obj_remove_flag(eye, LV_OBJ_FLAG_CLICKABLE);
         }
 
+        // highlight dots inside the eyes
+        left_glint_ = lv_obj_create(left_eye_);
+        right_glint_ = lv_obj_create(right_eye_);
+        for (auto* g : {left_glint_, right_glint_}) {
+            lv_obj_set_style_border_width(g, 0, 0);
+            lv_obj_set_style_pad_all(g, 0, 0);
+            lv_obj_set_style_shadow_width(g, 0, 0);
+            lv_obj_set_style_outline_width(g, 0, 0);
+            lv_obj_set_style_radius(g, LV_RADIUS_CIRCLE, 0);
+            lv_obj_set_style_bg_opa(g, LV_OPA_COVER, 0);
+            lv_obj_remove_flag(g, LV_OBJ_FLAG_SCROLLABLE);
+            lv_obj_remove_flag(g, LV_OBJ_FLAG_CLICKABLE);
+        }
+
+        BuildBoot();   // before the menu panel, so the settings menu can be drawn above it
         BuildMenu();
         UpdateThemeColor();
         ResetAnimation();
+        last_tick_ = lv_tick_get();
         Layout();
         tick_timer_ = lv_timer_create(TickCb, kTickMs, this);
     }
@@ -599,8 +835,11 @@ public:
             return false;
         }
         DisplayLockGuard lock(this);
-        emo_ = EmotionToMod(emotion ? emotion : "neutral");
-        Layout();
+        EmoMod m = EmotionToMod(emotion ? emotion : "neutral");
+        if (m.w_pct != emo_.w_pct || m.h_pct != emo_.h_pct || m.dy != emo_.dy || m.radius != emo_.radius) {
+            pop_v_ += 2.2f;  // little "pop" when the expression changes
+        }
+        emo_ = m;
         return true;
     }
 };
@@ -847,6 +1086,13 @@ private:
         // While the menu is open it selects / edits the menu item instead.
         button_.OnClick([this]() {
             if (IgnoreEarlyInput()) return;
+            if (display_->IsBootOpen()) {
+                int item = display_->BootClick();
+                if (item == kBootWifi) EnterWifiConfigMode();
+                else if (item == kBootReboot) RunAction(kItemReboot);
+                else if (item == kBootSleep) RunAction(kItemSleep);
+                return;
+            }
             if (display_->IsMenuOpen()) {
                 display_->MenuClick();
                 return;
@@ -862,6 +1108,10 @@ private:
         // Side button = open / close the menu.
         menu_button_.OnClick([this]() {
             if (IgnoreEarlyInput()) return;
+            if (display_->IsBootOpen()) {
+                display_->BootSkip();
+                return;
+            }
             display_->ToggleMenu();
         });
     }
@@ -870,6 +1120,10 @@ private:
         knob_ = new Knob(ENCODER_A_GPIO, ENCODER_B_GPIO);
         knob_->OnRotate([this](bool clockwise) {
             bool up = (clockwise == ENCODER_CLOCKWISE_IS_VOLUME_UP);
+            if (display_->IsBootOpen()) {
+                display_->BootRotate(up);
+                return;
+            }
             if (display_->IsMenuOpen()) {
                 display_->MenuRotate(up);
                 return;

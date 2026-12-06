@@ -5,7 +5,11 @@ NOT compiled or tested on hardware (the build sandbox has no ESP-IDF). Syntax/ty
 ## Features
 - Two eyes instead of the emoji. Eyes are **black on the light theme and white on the dark theme**
   (they follow the theme automatically, also when you switch it by voice).
-- Emotions change the shape of the eyes; blinking / looking around / breathing animation.
+- Emotions change the shape of the eyes (smooth transitions + a small "pop"). **No blinking**: springy gaze movement with
+  squash & stretch, breathing, tiny jitter and a highlight dot in each eye. All motion is time based (no judder).
+- **32Boot screen** at power-on: `boot32.c` as a half transparent background, Ventoy-like pixel font (unscii-16) and a menu:
+  Start Xiaozhi AI / Wi-Fi setup / Settings / Reboot / Deep sleep. Turn = move, push = select, side button = skip.
+  Auto boot after 6 s (stops as soon as you touch the encoder). The eyes then "wake up".
 - Encoder turn = volume (+/-5), encoder push = start/stop talking (during boot: Wi-Fi setup).
 - **Side button (the second button, not the encoder) = settings menu.**
 
@@ -18,7 +22,7 @@ Open/close: side button. Inside the menu:
 | push encoder | edit the selected value (push again = done); on Deep sleep / Reboot / Power off: push twice to confirm (within 3 s) |
 | side button | close the menu |
 
-Items: **Eyes** (Round, Soft square, Tall oval, Wide oval, Small dots), **Animation** (Off, Blink, Look around, Breathe),
+Items: **Eyes** (Round, Soft square, Tall oval, Wide oval, Small dots), **Animation** (Off, Breathe, Look around, Alive),
 **Eye position** (Up, Center, Down), **Brightness**, **Screen** (Normal / Flipped = rotate 180 deg),
 **Deep sleep**, **Reboot**, **Power off**. Settings are saved in NVS (namespace `eyes`). The menu closes itself after 30 s.
 
