@@ -328,6 +328,9 @@ choice BOARD_TYPE
     config BOARD_TYPE_LILYGO_T_CIRCLE_S3
         bool "LILYGO T-Circle-S3"
         depends on IDF_TARGET_ESP32S3
+    config BOARD_TYPE_LILYGO_T_EMBED
+        bool "LILYGO T-Embed (ES7210 mic, two-eyes face, encoder volume)"
+        depends on IDF_TARGET_ESP32S3
     config BOARD_TYPE_LILYGO_T_CIRCLE_S3_V11
         bool "LILYGO T-Circle-S3 V1.1 (PDM mic)"
         depends on IDF_TARGET_ESP32S3
