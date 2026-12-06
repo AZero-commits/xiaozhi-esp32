@@ -1,0 +1,11 @@
+{
+    "manufacturer": "lilygo",
+    "type": "lilygo-t-embed-cc1101",
+    "target": "esp32s3",
+    "builds": [
+        {
+            "name": "lilygo-t-embed-cc1101",
+            "sdkconfig_append": []
+        }
+    ]
+}

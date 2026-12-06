@@ -340,6 +340,9 @@ choice BOARD_TYPE
     config BOARD_TYPE_LILYGO_T_EMBED
         bool "LILYGO T-Embed (ES7210 mic, two-eyes face, encoder volume)"
         depends on IDF_TARGET_ESP32S3
+    config BOARD_TYPE_LILYGO_T_EMBED_CC1101
+        bool "LILYGO T-Embed CC1101 (two-eyes face, encoder volume)"
+        depends on IDF_TARGET_ESP32S3
     config BOARD_TYPE_M5STACK_ATOM_ECHOS3R
         bool "M5Stack AtomEchoS3R"
         depends on IDF_TARGET_ESP32S3
