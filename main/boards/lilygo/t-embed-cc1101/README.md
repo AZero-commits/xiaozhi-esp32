@@ -1,15 +1,36 @@
-# LilyGO T-Embed (original, PDM mic + MAX98357A (CC1101 version)) for xiaozhi-esp32
+# LilyGO T-Embed CC1101 (PDM mic + MAX98357A) for xiaozhi-esp32
 
-NOT compiled or tested on hardware (the build sandbox cannot reach components.espressif.com).
-For the T-Embed CC1101 version.
+NOT compiled or tested on hardware (the build sandbox has no ESP-IDF). Syntax/types were only checked against stub headers.
 
-Features: two round eyes (changes with emotion + blinks), rotary encoder = volume (+/-5, software volume),
-encoder push = start/stop talking (during boot: Wi-Fi setup).
+## Features
+- Two eyes instead of the emoji. Eyes are **black on the light theme and white on the dark theme**
+  (they follow the theme automatically, also when you switch it by voice).
+- Emotions change the shape of the eyes; blinking / looking around / breathing animation.
+- Encoder turn = volume (+/-5), encoder push = start/stop talking (during boot: Wi-Fi setup).
+- **Side button (the second button, not the encoder) = settings menu.**
+
+## Menu
+Open/close: side button. Inside the menu:
+
+| Control | Action |
+|---|---|
+| turn encoder | move up/down; in edit mode change the value |
+| push encoder | edit the selected value (push again = done); on Deep sleep / Reboot / Power off: push twice to confirm (within 3 s) |
+| side button | close the menu |
+
+Items: **Eyes** (Round, Soft square, Tall oval, Wide oval, Small dots), **Animation** (Off, Blink, Look around, Breathe),
+**Eye position** (Up, Center, Down), **Brightness**, **Screen** (Normal / Flipped = rotate 180 deg),
+**Deep sleep**, **Reboot**, **Power off**. Settings are saved in NVS (namespace `eyes`). The menu closes itself after 30 s.
+
+## Deep sleep / power off
+- **Deep sleep**: LCD, CC1101, LEDs are powered off (`BOARD_PWR_EN` low). Wake up: press the side button or the encoder button.
+- **Power off**: tells the BQ25896 charger chip to disconnect the battery ("ship mode"). Wake up: power button / plug in USB.
+  If the device is on USB power (or the chip does not answer) it reconnects the battery and goes to deep sleep instead.
 
 ## Build (ESP-IDF 5.4+, on your PC)
     git clone https://github.com/78/xiaozhi-esp32.git && cd xiaozhi-esp32
-    git apply /path/to/t-embed-kconfig-cmake.patch    # or copy the board folder and apply patch
-    python scripts/release.py lilygo-t-embed-cc1101          # builds a merged .bin in releases/
+    # copy this folder to main/boards/lilygo/t-embed-cc1101 (+ the Kconfig / CMakeLists changes from the first patch)
+    python scripts/release.py lilygo-t-embed-cc1101
     # or manually:
     idf.py set-target esp32s3 && idf.py menuconfig    # Xiaozhi Assistant -> Board Type -> LILYGO T-Embed CC1101
     idf.py build flash monitor
@@ -17,8 +38,10 @@ encoder push = start/stop talking (during boot: Wi-Fi setup).
 First boot: connect to the device Wi-Fi hotspot, enter your Wi-Fi, then enter the activation code
 shown on screen at xiaozhi.me. No token goes into the code.
 
-## If something is off
-- Picture shifted / mirrored / wrong colors: DISPLAY_MIRROR_X/Y, DISPLAY_OFFSET_Y, DISPLAY_INVERT_COLOR in config.h
-- Volume goes the wrong way: ENCODER_CLOCKWISE_IS_VOLUME_UP in config.h
-- No / quiet mic: AUDIO_CODEC_ES7210_ADDR, input gain in tembed_audio_codec (Read() mixes all 4 ES7210 slots)
-- Silence from speaker: check gpio 46 (power) and MAX98357A pins in config.h
+## If something is off (all in config.h)
+- Screen upside down / mirrored: `DISPLAY_MIRROR_X/Y` (or use menu: Screen -> Flipped). Colors wrong: `DISPLAY_INVERT_COLOR`.
+- Side button does nothing: `MENU_BTN_GPIO` (GPIO 6 = LilyGO `BOARD_USER_KEY`).
+- Wake-up buttons: `WAKEUP_BTN_1_GPIO`, `WAKEUP_BTN_2_GPIO` (must be GPIO 0..21).
+- Power off only goes to deep sleep: check `BOARD_I2C_SDA/SCL` and `BQ25896_I2C_ADDR` (look at the log: "BQ25896 not reachable").
+- Volume goes the wrong way: `ENCODER_CLOCKWISE_IS_VOLUME_UP`.
+- Menu text is English only (the default LVGL font has no Cyrillic).

@@ -28,6 +28,22 @@
 // Swap if turning right lowers the volume:
 #define ENCODER_CLOCKWISE_IS_VOLUME_UP true
 
+// Second (side) button of the T-Embed: opens / closes the settings menu.
+// LilyGO calls it BOARD_USER_KEY (GPIO 6). If the menu does not react, check this pin.
+#define MENU_BTN_GPIO GPIO_NUM_6
+
+// Deep sleep: the device wakes up when ANY of these buttons is pressed (active low).
+// Both pins must be RTC-capable (GPIO 0..21 on ESP32-S3).
+#define WAKEUP_BTN_1_GPIO MENU_BTN_GPIO
+#define WAKEUP_BTN_2_GPIO ENCODER_BTN_GPIO
+
+// Power management chip BQ25896 (used for a real "Power off" = ship mode).
+// If the I2C pins are wrong the code tries them swapped; if the chip does not answer,
+// "Power off" falls back to deep sleep.
+#define BOARD_I2C_SDA GPIO_NUM_8
+#define BOARD_I2C_SCL GPIO_NUM_18
+#define BQ25896_I2C_ADDR 0x6B
+
 // Other devices on the shared SPI bus: keep their chip selects HIGH so they don't talk
 #define BOARD_SD_CS_GPIO   GPIO_NUM_13
 #define BOARD_LORA_CS_GPIO GPIO_NUM_12
@@ -45,9 +61,11 @@
 
 #define DISPLAY_WIDTH    320
 #define DISPLAY_HEIGHT   170
+// Default orientation (rotated 180 deg compared to the first version, which was upside down).
+// In the menu: Screen -> Flipped turns it 180 deg again (saved in NVS).
 #define DISPLAY_SWAP_XY  true
-#define DISPLAY_MIRROR_X true
-#define DISPLAY_MIRROR_Y false
+#define DISPLAY_MIRROR_X false
+#define DISPLAY_MIRROR_Y true
 #define DISPLAY_INVERT_COLOR true
 #define DISPLAY_OFFSET_X 0
 #define DISPLAY_OFFSET_Y 35
