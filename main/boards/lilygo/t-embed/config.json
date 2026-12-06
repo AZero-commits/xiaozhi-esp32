@@ -5,12 +5,7 @@
     "builds": [
         {
             "name": "lilygo-t-embed",
-            "sdkconfig_append": [
-                "CONFIG_SPIRAM_MODE_OCT=y",
-                "CONFIG_SPIRAM_SPEED_80M=y",
-                "CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y",
-                "CONFIG_PARTITION_TABLE_CUSTOM_FILENAME=\"partitions/v1/16m.csv\""
-            ]
+            "sdkconfig_append": []
         }
     ]
 }
