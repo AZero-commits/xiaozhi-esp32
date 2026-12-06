@@ -7,9 +7,11 @@ NOT compiled or tested on hardware (the build sandbox has no ESP-IDF). Syntax/ty
   (they follow the theme automatically, also when you switch it by voice).
 - Emotions change the shape of the eyes (smooth transitions + a small "pop"). **No blinking**: springy gaze movement with
   squash & stretch, breathing, tiny jitter and a highlight dot in each eye. All motion is time based (no judder).
-- **32Boot screen** at power-on: `boot32.c` as a half transparent background, Ventoy-like pixel font (unscii-16) and a menu:
-  Start Xiaozhi AI / Wi-Fi setup / Settings / Reboot / Deep sleep. Turn = move, push = select, side button = skip.
-  Auto boot after 6 s (stops as soon as you touch the encoder). The eyes then "wake up".
+- **32Boot** is a separate firmware (folder `32boot/`, factory partition) that starts FIRST: small menu on the left,
+  semi-transparent over `boot32.c`, BIOS pixel font (unscii-8). Turn = move, push = select, side button = back.
+  Items: Xiaozhi AI / SD card .bin / Reboot / Deep sleep. Auto-start of Xiaozhi after 3 s (any touch stops it).
+  SD card: put app images (`xiaozhi.bin`-style, NOT merged-binary) in the root of the card -> 32Boot flashes it into
+  the free OTA slot and starts it.
 - Encoder turn = volume (+/-5), encoder push = start/stop talking (during boot: Wi-Fi setup).
 - **Side button (the second button, not the encoder) = settings menu.**
 
@@ -49,3 +51,13 @@ shown on screen at xiaozhi.me. No token goes into the code.
 - Power off only goes to deep sleep: check `BOARD_I2C_SDA/SCL` and `BQ25896_I2C_ADDR` (look at the log: "BQ25896 not reachable").
 - Volume goes the wrong way: `ENCODER_CLOCKWISE_IS_VOLUME_UP`.
 - Menu text is English only (the default LVGL font has no Cyrillic).
+
+## 32Boot / flashing
+Flash layout (`partitions.csv`): factory = 32Boot, ota_0/ota_1 = Xiaozhi and the SD-card app, `assets`.
+CI builds both and merges them: **`releases/t-embed-32boot-full.bin`**, flash once at 0x0
+(`esptool.py --chip esp32s3 write_flash 0x0 t-embed-32boot-full.bin`).
+How it works: when Xiaozhi starts it wipes `otadata` (see `ArmBoot32()`), so every reset goes through 32Boot again.
+A foreign app from the SD card stays the boot app until you hold the **side button for 3 s at power-on**
+(bootloader "factory reset" on GPIO 6) - that brings 32Boot back. Your settings (NVS) are not erased.
+Look & feel (font, row height, transparency, auto-boot time, encoder steps) = `#define`s on top of `32boot/main/main.c`.
+NOT compiled on hardware here. If the display looks wrong change the swap/mirror/offset lines in `init_display()`.

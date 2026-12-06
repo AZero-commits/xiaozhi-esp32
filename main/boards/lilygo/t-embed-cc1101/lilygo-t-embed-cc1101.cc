@@ -12,6 +12,9 @@
 #include <esp_timer.h>
 #include <esp_sleep.h>
 #include <esp_system.h>
+#include <esp_ota_ops.h>
+#include <esp_partition.h>
+#include <nvs.h>
 #include <atomic>
 #include <cmath>
 #include <functional>
@@ -27,14 +30,25 @@
 
 #define TAG "LilygoTEmbedCc1101Board"
 
-extern "C" const lv_image_dsc_t boot32;  // 32Boot background (boot32.c, 320x170 RGB565)
 
-// Ventoy-like pixel font (unscii-16). Needs CONFIG_LV_FONT_UNSCII_16=y (set in config.json).
-#if LV_FONT_UNSCII_16
-#define BOOT_FONT (&lv_font_unscii_16)
-#else
-#define BOOT_FONT LV_FONT_DEFAULT
-#endif
+// 32Boot lives in the factory partition and runs first. When Xiaozhi starts it remembers which OTA slot it
+// runs from (NVS "32boot"/"xz") and wipes otadata, so the next reset (power on / reboot / wake up) goes
+// through 32Boot again. 32Boot then starts the Xiaozhi slot itself.
+static void ArmBoot32() {
+    const esp_partition_t* run = esp_ota_get_running_partition();
+    if (run != nullptr && run->subtype >= ESP_PARTITION_SUBTYPE_APP_OTA_MIN &&
+        run->subtype < ESP_PARTITION_SUBTYPE_APP_OTA_MAX) {
+        nvs_handle_t h;
+        if (nvs_open("32boot", NVS_READWRITE, &h) == ESP_OK) {
+            nvs_set_u8(h, "xz", static_cast<uint8_t>(run->subtype - ESP_PARTITION_SUBTYPE_APP_OTA_MIN));
+            nvs_commit(h);
+            nvs_close(h);
+        }
+        const esp_partition_t* od =
+            esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_OTA, nullptr);
+        if (od != nullptr) esp_partition_erase_range(od, 0, od->size);
+    }
+}
 
 #define ARRAY_LEN(a) (static_cast<int>(sizeof(a) / sizeof((a)[0])))
 
@@ -76,9 +90,6 @@ static const EyeStyleDef kEyeStyles[] = {
 
 enum EyeAnim { kAnimOff = 0, kAnimBreathe, kAnimLook, kAnimAlive };
 static const char* const kAnimNames[] = {"Off", "Breathe", "Look around", "Alive"};
-
-enum BootItem { kBootStart = 0, kBootWifi, kBootSettings, kBootReboot, kBootSleep, kBootCount };
-static const char* const kBootNames[kBootCount] = {"Start Xiaozhi AI", "Wi-Fi setup", "Settings", "Reboot", "Deep sleep"};
 
 static const char* const kPosNames[] = {"Up", "Center", "Down"};
 static const int kPosOffsets[] = {-18, 0, 16};
@@ -130,7 +141,6 @@ private:
     static constexpr uint32_t kMenuIdleMs = 30000;
     static constexpr uint32_t kArmMs = 3000;
 
-    static constexpr uint32_t kBootMs = 6000;
 
     // --- eyes ---
     lv_obj_t* eyes_layer_ = nullptr;
@@ -161,16 +171,6 @@ private:
     EyeGeom applied_[2];
     int applied_black_ = -1;
 
-    // --- 32Boot screen ---
-    lv_obj_t* boot_root_ = nullptr;
-    lv_obj_t* boot_row_[kBootCount] = {};
-    lv_obj_t* boot_lbl_[kBootCount] = {};
-    lv_obj_t* boot_count_ = nullptr;
-    std::atomic<bool> boot_open_{false};
-    int boot_sel_ = 0;
-    bool boot_auto_ = true;
-    uint32_t boot_deadline_ = 0;
-    int boot_secs_ = -1;
 
     // --- settings (saved in NVS namespace "eyes") ---
     int style_ = 0;
@@ -375,11 +375,6 @@ private:
             next_theme_check_ = now + 300;
         }
 
-        // The boot screen covers everything: the eyes sleep under it (no redraw, no flicker).
-        if (boot_open_) {
-            BootTick(now);
-            return;
-        }
 
         if (dt > 0.0f) {
             Animate(now, dt);
@@ -395,105 +390,6 @@ private:
                 armed_item_ = -1;
                 MenuRefresh();
             }
-        }
-    }
-
-    // ----------------------------------------------------------------------------------------
-    // 32Boot screen (Ventoy-like): 32boot image as a half transparent background + text menu
-    // ----------------------------------------------------------------------------------------
-    void BuildBoot() {
-        boot_root_ = lv_obj_create(lv_layer_top());
-        lv_obj_set_size(boot_root_, LV_HOR_RES, LV_VER_RES);
-        lv_obj_set_pos(boot_root_, 0, 0);
-        lv_obj_set_style_bg_color(boot_root_, lv_color_black(), 0);
-        lv_obj_set_style_bg_opa(boot_root_, LV_OPA_COVER, 0);  // opaque: nothing below is redrawn
-        lv_obj_set_style_border_width(boot_root_, 0, 0);
-        lv_obj_set_style_radius(boot_root_, 0, 0);
-        lv_obj_set_style_pad_all(boot_root_, 0, 0);
-        lv_obj_set_style_shadow_width(boot_root_, 0, 0);
-        lv_obj_remove_flag(boot_root_, LV_OBJ_FLAG_SCROLLABLE);
-        lv_obj_remove_flag(boot_root_, LV_OBJ_FLAG_CLICKABLE);
-
-        lv_obj_t* img = lv_image_create(boot_root_);
-        lv_image_set_src(img, &boot32);
-        lv_obj_set_pos(img, 0, 0);
-        lv_obj_set_style_image_opa(img, LV_OPA_50, 0);  // transparent, but not fully
-
-        auto make_label = [&](lv_obj_t* parent, const char* text, lv_color_t col) {
-            lv_obj_t* l = lv_label_create(parent);
-            lv_obj_set_style_text_font(l, BOOT_FONT, 0);
-            lv_obj_set_style_text_color(l, col, 0);
-            lv_label_set_text(l, text);
-            return l;
-        };
-        lv_obj_align(make_label(boot_root_, "32Boot 1.0", lv_color_white()), LV_ALIGN_TOP_LEFT, 8, 5);
-        boot_count_ = make_label(boot_root_, "", lv_color_hex(0xDDE6FF));
-        lv_obj_align(boot_count_, LV_ALIGN_TOP_RIGHT, -8, 5);
-        lv_obj_align(make_label(boot_root_, "Enter:Boot  Turn:Move  Side:Skip", lv_color_hex(0xDDE6FF)),
-                     LV_ALIGN_BOTTOM_LEFT, 8, -3);
-
-        for (int y : {25, 147}) {  // thin Ventoy-like separators
-            lv_obj_t* line = lv_obj_create(boot_root_);
-            lv_obj_set_size(line, LV_HOR_RES - 16, 1);
-            lv_obj_set_pos(line, 8, y);
-            lv_obj_set_style_bg_color(line, lv_color_white(), 0);
-            lv_obj_set_style_bg_opa(line, LV_OPA_70, 0);
-            lv_obj_set_style_border_width(line, 0, 0);
-            lv_obj_set_style_radius(line, 0, 0);
-            lv_obj_remove_flag(line, LV_OBJ_FLAG_SCROLLABLE);
-        }
-
-        for (int i = 0; i < kBootCount; i++) {
-            lv_obj_t* row = lv_obj_create(boot_root_);
-            lv_obj_set_size(row, LV_HOR_RES - 16, 20);
-            lv_obj_set_pos(row, 8, 30 + i * 23);
-            lv_obj_set_style_radius(row, 0, 0);
-            lv_obj_set_style_border_width(row, 0, 0);
-            lv_obj_set_style_pad_all(row, 0, 0);
-            lv_obj_set_style_shadow_width(row, 0, 0);
-            lv_obj_set_style_bg_color(row, lv_color_hex(0xF2F2F2), 0);
-            lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
-            lv_obj_remove_flag(row, LV_OBJ_FLAG_CLICKABLE);
-            lv_obj_t* l = make_label(row, kBootNames[i], lv_color_white());
-            lv_obj_align(l, LV_ALIGN_LEFT_MID, 8, 0);
-            boot_row_[i] = row;
-            boot_lbl_[i] = l;
-        }
-        boot_sel_ = 0;
-        boot_auto_ = true;
-        boot_deadline_ = lv_tick_get() + kBootMs;
-        boot_secs_ = -1;
-        boot_open_ = true;
-        BootRefresh();
-    }
-
-    void BootRefresh() {
-        for (int i = 0; i < kBootCount; i++) {
-            const bool sel = (i == boot_sel_);
-            lv_obj_set_style_bg_opa(boot_row_[i], sel ? LV_OPA_90 : LV_OPA_TRANSP, 0);
-            lv_obj_set_style_text_color(boot_lbl_[i], sel ? lv_color_black() : lv_color_white(), 0);
-        }
-    }
-
-    void BootCloseLocked() {
-        lv_obj_add_flag(boot_root_, LV_OBJ_FLAG_HIDDEN);
-        boot_open_ = false;
-        pop_ = 0.04f;  // the eyes "wake up": grow from nothing with a small overshoot
-        pop_v_ = 0;
-        last_tick_ = lv_tick_get();
-    }
-
-    void BootTick(uint32_t now) {
-        if (!boot_auto_) return;
-        const int32_t left = static_cast<int32_t>(boot_deadline_ - now);
-        if (left <= 0) {
-            BootCloseLocked();
-            return;
-        }
-        const int secs = (left + 999) / 1000;
-        if (secs != boot_secs_) {
-            boot_secs_ = secs;
-            lv_label_set_text_fmt(boot_count_, "Boot in %ds", secs);
         }
     }
 
@@ -657,39 +553,6 @@ public:
     void OnFlip(std::function<void(bool)> cb) { on_flip_ = cb; }
 
     bool IsMenuOpen() const { return menu_open_; }
-    bool IsBootOpen() const { return boot_open_; }
-
-    // Encoder turned while the 32Boot screen is open
-    void BootRotate(bool up) {
-        DisplayLockGuard lock(this);
-        if (!boot_open_) return;
-        if (boot_auto_) {
-            boot_auto_ = false;
-            lv_label_set_text(boot_count_, "Auto boot off");
-        }
-        boot_sel_ = (boot_sel_ + (up ? 1 : kBootCount - 1)) % kBootCount;
-        BootRefresh();
-    }
-
-    // Encoder pressed: returns the chosen BootItem (the board runs Wi-Fi setup / reboot / sleep), -1 if none
-    int BootClick() {
-        int item;
-        {
-            DisplayLockGuard lock(this);
-            if (!boot_open_) return -1;
-            item = boot_sel_;
-            BootCloseLocked();
-        }
-        if (item == kBootSettings) ToggleMenu();
-        return item;
-    }
-
-    // Side button: skip the boot screen
-    void BootSkip() {
-        DisplayLockGuard lock(this);
-        if (boot_open_) BootCloseLocked();
-    }
-
     int SavedBrightness() {
         Settings s("eyes", false);
         int idx = s.GetInt("bright", 3);
@@ -821,7 +684,6 @@ public:
             lv_obj_remove_flag(g, LV_OBJ_FLAG_CLICKABLE);
         }
 
-        BuildBoot();   // before the menu panel, so the settings menu can be drawn above it
         BuildMenu();
         UpdateThemeColor();
         ResetAnimation();
@@ -1082,17 +944,10 @@ private:
     }
 
     void InitializeButtons() {
-        // Encoder push = start/stop talking (also enters Wi-Fi setup during boot).
+        // Encoder push = start/stop talking.
         // While the menu is open it selects / edits the menu item instead.
         button_.OnClick([this]() {
             if (IgnoreEarlyInput()) return;
-            if (display_->IsBootOpen()) {
-                int item = display_->BootClick();
-                if (item == kBootWifi) EnterWifiConfigMode();
-                else if (item == kBootReboot) RunAction(kItemReboot);
-                else if (item == kBootSleep) RunAction(kItemSleep);
-                return;
-            }
             if (display_->IsMenuOpen()) {
                 display_->MenuClick();
                 return;
@@ -1108,10 +963,6 @@ private:
         // Side button = open / close the menu.
         menu_button_.OnClick([this]() {
             if (IgnoreEarlyInput()) return;
-            if (display_->IsBootOpen()) {
-                display_->BootSkip();
-                return;
-            }
             display_->ToggleMenu();
         });
     }
@@ -1120,10 +971,6 @@ private:
         knob_ = new Knob(ENCODER_A_GPIO, ENCODER_B_GPIO);
         knob_->OnRotate([this](bool clockwise) {
             bool up = (clockwise == ENCODER_CLOCKWISE_IS_VOLUME_UP);
-            if (display_->IsBootOpen()) {
-                display_->BootRotate(up);
-                return;
-            }
             if (display_->IsMenuOpen()) {
                 display_->MenuRotate(up);
                 return;
@@ -1139,6 +986,7 @@ private:
 
 public:
     LilygoTEmbedCc1101Board() : button_(BOOT_BUTTON_GPIO), menu_button_(MENU_BTN_GPIO) {
+        ArmBoot32();
         InitializePower();
         InitializeSpi();
         InitializeDisplay();
