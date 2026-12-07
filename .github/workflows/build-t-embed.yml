@@ -1,0 +1,52 @@
+name: Build T-Embed CC1101
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "main/boards/lilygo/t-embed-cc1101/**"
+      - "32boot/**"
+      - "scripts/register_t_embed.py"
+      - "scripts/make_full_image.py"
+      - ".github/workflows/build-t-embed.yml"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: espressif/idf:v5.5.1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Register board
+        run: python3 scripts/register_t_embed.py
+
+      - name: Build Xiaozhi
+        shell: bash
+        run: |
+          git config --global --add safe.directory '*'
+          . $IDF_PATH/export.sh
+          python scripts/release.py lilygo-t-embed-cc1101
+
+      - name: Build 32Boot
+        shell: bash
+        run: |
+          . $IDF_PATH/export.sh
+          cd 32boot
+          idf.py set-target esp32s3
+          idf.py build
+
+      - name: Merge into one image
+        shell: bash
+        run: |
+          . $IDF_PATH/export.sh
+          python3 scripts/make_full_image.py
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: t-embed-firmware
+          path: |
+            releases/**
+            build/xiaozhi.bin
+            32boot/build/32boot.bin
