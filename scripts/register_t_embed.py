@@ -60,12 +60,25 @@ i = next((n for n, x in enumerate(L) if "CONFIG_" + OLD_K in x and x.strip().sta
 if i is None:
     sys.exit("CMake: T-Circle-S3 entry not found")
 j = cmake_end(L, i)
-block = [x.replace(OLD_K, NEW_K).replace('"' + OLD_D + '"', '"' + NEW_D + '"') for x in L[i:j]]
+block = [x.replace(OLD_K, NEW_K) for x in L[i:j]]
 block[0] = re.sub(r"^(\s*)if\(", r"\1elseif(", block[0])
+# point BOARD_DIR at our board folder (main/boards/lilygo/t-embed-cc1101), whatever format the old entry used
+BOARD_DIR_NEW = "lilygo/t-embed-cc1101"
+done = False
+for n, x in enumerate(block):
+    if re.search(r"set\(\s*BOARD_DIR\b", x):
+        block[n] = re.sub(r'set\(\s*BOARD_DIR\s+"[^"]*"\s*\)', 'set(BOARD_DIR "' + BOARD_DIR_NEW + '")', x)
+        done = True
+if not done:
+    block.insert(1, '    set(BOARD_DIR "' + BOARD_DIR_NEW + '")')
 L[j:j] = block
 save(p, L, nl)
 
+if not os.path.isfile(os.path.join("main", "boards", "lilygo", "t-embed-cc1101", "config.h")):
+    sys.exit("board folder main/boards/lilygo/t-embed-cc1101 not found")
 txt = nl.join(L)
-if txt.count('"' + NEW_D + '"') != 1 or txt.count("CONFIG_" + NEW_K + ")") != 1:
+if txt.count("CONFIG_" + NEW_K + ")") != 1 or txt.count('set(BOARD_DIR "' + BOARD_DIR_NEW + '")') != 1:
+    print("---- debug: block written ----")
+    print("\n".join(block))
     sys.exit("CMake: unexpected result")
 print("T-Embed CC1101 registered")
