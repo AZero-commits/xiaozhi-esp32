@@ -27,7 +27,10 @@ jobs:
         run: |
           git config --global --add safe.directory '*'
           . $IDF_PATH/export.sh
-          python scripts/release.py lilygo-t-embed-cc1101
+          python scripts/build.py --list-boards | grep -i embed || true
+          python scripts/build.py lilygo/t-embed-cc1101 \
+            || python scripts/build.py lilygo-t-embed-cc1101 \
+            || python scripts/build.py t-embed-cc1101
 
       - name: Build 32Boot
         shell: bash
